@@ -5,3 +5,6 @@ transformers==4.35.2
 Pillow==10.0.1
 requests==2.31.0
 numpy==1.24.3
+timm==0.9.12
+einops==0.7.0
+flash-attn==2.3.6
