@@ -5,7 +5,10 @@ import requests
 from transformers import AutoProcessor, AutoModelForCausalLM
 import io
 import numpy as np
-import sys
+import warnings
+
+# Suppress warnings
+warnings.filterwarnings("ignore")
 
 # Global variables for model
 model = None
@@ -23,29 +26,40 @@ def load_model():
         processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
         
         print("Loading model...")
+        # Load model with CPU fallback and without flash attention if not available
         model = AutoModelForCausalLM.from_pretrained(
             model_name, 
             trust_remote_code=True,
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
-            device_map="auto" if torch.cuda.is_available() else None
+            torch_dtype=torch.float32,  # Use float32 for better compatibility
+            device_map=None,  # Let's handle device mapping manually
+            attn_implementation="eager"  # Use eager attention instead of flash attention
         )
         
-        # Move model to GPU if available
+        # Determine device
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        if not torch.cuda.is_available():
-            model = model.to(device)
+        model = model.to(device)
         
         print(f"Model loaded successfully on {device}!")
         return f"✅ Model loaded successfully on {device}!"
         
-    except ImportError as e:
-        error_msg = f"Missing dependencies: {str(e)}"
-        print(error_msg)
-        return f"❌ {error_msg}"
     except Exception as e:
-        error_msg = f"Error loading model: {str(e)}"
-        print(error_msg)
-        return f"❌ {error_msg}"
+        # Try loading with minimal configuration
+        try:
+            print("Trying fallback loading...")
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name, 
+                trust_remote_code=True,
+                torch_dtype=torch.float32,
+                low_cpu_mem_usage=True
+            )
+            device = "cpu"
+            model = model.to(device)
+            print(f"Model loaded successfully on {device} (fallback mode)!")
+            return f"✅ Model loaded successfully on {device} (fallback mode)!"
+        except Exception as e2:
+            error_msg = f"Error loading model: {str(e2)}"
+            print(error_msg)
+            return f"❌ {error_msg}"
 
 def run_florence_inference(image, task_prompt):
     """Run inference with Florence-2 model"""
@@ -62,14 +76,15 @@ def run_florence_inference(image, task_prompt):
         if device == "cuda":
             inputs = {k: v.to(device) if torch.is_tensor(v) else v for k, v in inputs.items()}
         
-        # Generate
+        # Generate with more conservative settings
         with torch.no_grad():
             generated_ids = model.generate(
                 input_ids=inputs["input_ids"],
                 pixel_values=inputs["pixel_values"],
                 max_new_tokens=1024,
                 num_beams=3,
-                do_sample=False
+                do_sample=False,
+                early_stopping=True
             )
         
         # Decode the generated text
@@ -110,20 +125,16 @@ def draw_bounding_boxes(image, detections, task_type):
             for i, (bbox, label) in enumerate(zip(bboxes, labels)):
                 color = colors[i % len(colors)]
                 
+                # Ensure bbox coordinates are valid
+                bbox = [max(0, int(coord)) for coord in bbox]
+                
                 # Draw bounding box
                 draw.rectangle(bbox, outline=color, width=3)
                 
                 # Draw label
                 label_text = str(label)
-                if font:
-                    try:
-                        text_bbox = draw.textbbox((0, 0), label_text, font=font)
-                        text_width = text_bbox[2] - text_bbox[0]
-                        text_height = text_bbox[3] - text_bbox[1]
-                    except:
-                        text_width, text_height = len(label_text) * 8, 20
-                else:
-                    text_width, text_height = len(label_text) * 8, 20
+                text_width = len(label_text) * 8
+                text_height = 20
                 
                 # Background for text
                 draw.rectangle(
@@ -140,6 +151,9 @@ def draw_bounding_boxes(image, detections, task_type):
             for i, (bbox, label) in enumerate(zip(bboxes, labels)):
                 color = 'red'
                 
+                # Ensure bbox coordinates are valid
+                bbox = [max(0, int(coord)) for coord in bbox]
+                
                 # Draw bounding box
                 draw.rectangle(bbox, outline=color, width=2)
                 
@@ -147,15 +161,8 @@ def draw_bounding_boxes(image, detections, task_type):
                 display_label = str(label)[:50] + "..." if len(str(label)) > 50 else str(label)
                 
                 # Draw text background and text
-                if font:
-                    try:
-                        text_bbox = draw.textbbox((0, 0), display_label, font=font)
-                        text_width = text_bbox[2] - text_bbox[0]
-                        text_height = text_bbox[3] - text_bbox[1]
-                    except:
-                        text_width, text_height = len(display_label) * 8, 20
-                else:
-                    text_width, text_height = len(display_label) * 8, 20
+                text_width = len(display_label) * 6
+                text_height = 20
                 
                 draw.rectangle(
                     [bbox[0], bbox[1] - text_height - 4, bbox[0] + text_width + 4, bbox[1]], 
@@ -178,6 +185,13 @@ def detect_objects(image, task_type):
         image = Image.fromarray(image).convert('RGB')
     else:
         image = image.convert('RGB')
+    
+    # Resize image if too large to avoid memory issues
+    max_size = 1024
+    if max(image.size) > max_size:
+        ratio = max_size / max(image.size)
+        new_size = tuple(int(dim * ratio) for dim in image.size)
+        image = image.resize(new_size, Image.Resampling.LANCZOS)
     
     # Task mapping
     task_prompts = {
@@ -246,20 +260,11 @@ print(load_status)
 def create_interface():
     with gr.Blocks(
         title="Florence-2 Object Detection",
-        theme=gr.themes.Soft(),
-        css="""
-        .gradio-container {
-            max-width: 1200px !important;
-        }
-        .main-header {
-            text-align: center;
-            margin-bottom: 2rem;
-        }
-        """
+        theme=gr.themes.Soft()
     ) as demo:
         
         gr.HTML(f"""
-        <div class="main-header">
+        <div style="text-align: center; margin-bottom: 2rem;">
             <h1>🔍 Florence-2 Object Detection</h1>
             <p>Upload an image and detect objects using Microsoft's Florence-2 model</p>
             <p><strong>Status:</strong> {load_status}</p>
@@ -313,7 +318,6 @@ def create_interface():
             gr.Examples(
                 examples=[
                     ["https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg", "Object Detection"],
-                    ["https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg", "Dense Region Caption"],
                 ],
                 inputs=[input_image, task_dropdown],
                 outputs=[output_image, output_text],
