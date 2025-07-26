@@ -6,3 +6,4 @@ huggingface_hub>=0.22.0
 torchvision>=0.16.0
 einops>=0.7.0
 gradio>=4.0.0
+timm
