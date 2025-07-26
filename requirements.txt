@@ -1,3 +1,4 @@
+flash-attn==2.3.6
 torch==2.1.0
 torchvision==0.16.0
 transformers==4.35.2
@@ -7,4 +8,4 @@ requests==2.31.0
 numpy==1.24.3
 timm==0.9.12
 einops==0.7.0
-flash-attn==2.3.6
+
