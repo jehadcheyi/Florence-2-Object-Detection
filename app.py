@@ -126,4 +126,4 @@ image_description_interface = gr.Interface(
 )
 
 # Launch
-image_description_interface.launch(debug=True, ssr_mode=False)
+image_description_interface.launch(debug=True, ssr_mode=False, share=True)
