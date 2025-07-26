@@ -1,15 +1,12 @@
----
-title: Florence 2
-emoji: 📉
-colorFrom: pink
-colorTo: purple
+title: Florence-2 Models
+emoji: 🏃
+colorFrom: blue
+colorTo: gray
 sdk: gradio
-sdk_version: 5.38.2
-app_file: app.py
-pinned: false
+pinned: true
 license: apache-2.0
----
-
+short_description: Florence-2-large / Florence-2-base
+sdk_version: 5.38.0
 # Car Detection with Florence 2
 
 This project implements a car detection system using Microsoft's Florence 2 model via the Hugging Face Inference API, deployed as a Hugging Face Space. The system can detect cars and other vehicles in images with high accuracy, leveraging Florence 2's powerful vision capabilities.
