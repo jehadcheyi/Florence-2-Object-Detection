@@ -1,4 +1,4 @@
-transformers
+
 torch
 timm
 pillow
@@ -6,17 +6,12 @@ accelerate
 huggingface_hub
 hf_xet
 torchvision
-torch
 
-# Core dependencies
+
 torch>=2.1.0
 transformers>=4.41.1
 einops>=0.8.1
-Pillow
 gradio
 
-# Optional: Florence-2 acceleration
-flash-attn==2.8.2  # Add --no-build-isolation and skip CUDA if needed at runtime
-
-# Optional: For HTTP requests, if you ever download images
+flash-attn==2.8.2  
 requests
