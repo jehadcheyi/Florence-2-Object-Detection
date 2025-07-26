@@ -1,5 +1,4 @@
-
-transformers>=4.41.1
+transformers
 torch
 timm
 pillow
@@ -7,7 +6,4 @@ accelerate
 huggingface_hub
 hf_xet
 torchvision
-einops>=0.8.1
-gradio
-flash-attn==2.8.2  
-requests
+torch
