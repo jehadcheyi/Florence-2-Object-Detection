@@ -1,4 +1,4 @@
-import streamlit as st
+import gradio as gr
 import torch
 from PIL import Image, ImageDraw, ImageFont
 import requests
@@ -6,16 +6,15 @@ from transformers import AutoProcessor, AutoModelForCausalLM
 import io
 import numpy as np
 
-# Set page config
-st.set_page_config(
-    page_title="Florence-2 Object Detection",
-    page_icon="🔍",
-    layout="wide"
-)
+# Global variables for model
+model = None
+processor = None
+device = None
 
-@st.cache_resource
 def load_model():
     """Load Florence-2 model and processor"""
+    global model, processor, device
+    
     try:
         model_name = "microsoft/Florence-2-base"
         
@@ -31,13 +30,17 @@ def load_model():
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model = model.to(device)
         
-        return model, processor, device
+        return f"Model loaded successfully on {device}!"
     except Exception as e:
-        st.error(f"Error loading model: {str(e)}")
-        return None, None, None
+        return f"Error loading model: {str(e)}"
 
-def run_florence_inference(model, processor, device, image, task_prompt):
+def run_florence_inference(image, task_prompt):
     """Run inference with Florence-2 model"""
+    global model, processor, device
+    
+    if model is None:
+        return None, "Model not loaded. Please wait for model to load."
+    
     try:
         # Prepare inputs
         inputs = processor(text=task_prompt, images=image, return_tensors="pt").to(device)
@@ -54,25 +57,31 @@ def run_florence_inference(model, processor, device, image, task_prompt):
         
         # Decode the generated text
         generated_text = processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
-        parsed_answer = processor.post_process_generation(generated_text, task=task_prompt, image_size=(image.width, image.height))
+        parsed_answer = processor.post_process_generation(
+            generated_text, 
+            task=task_prompt, 
+            image_size=(image.width, image.height)
+        )
         
-        return parsed_answer
+        return parsed_answer, "Success"
     except Exception as e:
-        st.error(f"Error during inference: {str(e)}")
-        return None
+        return None, f"Error during inference: {str(e)}"
 
 def draw_bounding_boxes(image, detections, task_type):
     """Draw bounding boxes on image"""
+    if detections is None:
+        return image
+    
     draw_image = image.copy()
     draw = ImageDraw.Draw(draw_image)
     
-    # Try to load a font, fallback to default if not available
+    # Use default font
     try:
-        font = ImageFont.truetype("arial.ttf", 20)
-    except:
         font = ImageFont.load_default()
+    except:
+        font = None
     
-    if task_type == "object_detection":
+    if task_type in ["object_detection", "region_proposal"]:
         if 'bboxes' in detections and 'labels' in detections:
             bboxes = detections['bboxes']
             labels = detections['labels']
@@ -86,16 +95,19 @@ def draw_bounding_boxes(image, detections, task_type):
                 draw.rectangle(bbox, outline=color, width=3)
                 
                 # Draw label
-                text_bbox = draw.textbbox((0, 0), label, font=font)
-                text_width = text_bbox[2] - text_bbox[0]
-                text_height = text_bbox[3] - text_bbox[1]
+                if font:
+                    text_bbox = draw.textbbox((0, 0), str(label), font=font)
+                    text_width = text_bbox[2] - text_bbox[0]
+                    text_height = text_bbox[3] - text_bbox[1]
+                else:
+                    text_width, text_height = 100, 20
                 
                 # Background for text
                 draw.rectangle(
                     [bbox[0], bbox[1] - text_height - 4, bbox[0] + text_width + 4, bbox[1]], 
                     fill=color
                 )
-                draw.text((bbox[0] + 2, bbox[1] - text_height - 2), label, fill="white", font=font)
+                draw.text((bbox[0] + 2, bbox[1] - text_height - 2), str(label), fill="white", font=font)
     
     elif task_type == "dense_region_caption":
         if 'bboxes' in detections and 'labels' in detections:
@@ -108,149 +120,191 @@ def draw_bounding_boxes(image, detections, task_type):
                 # Draw bounding box
                 draw.rectangle(bbox, outline=color, width=2)
                 
-                # Draw caption
-                words = label.split()
-                lines = []
-                current_line = []
-                
-                for word in words:
-                    current_line.append(word)
-                    if len(' '.join(current_line)) > 30:  # Wrap text
-                        lines.append(' '.join(current_line[:-1]))
-                        current_line = [word]
-                
-                if current_line:
-                    lines.append(' '.join(current_line))
+                # Truncate long labels
+                display_label = str(label)[:50] + "..." if len(str(label)) > 50 else str(label)
                 
                 # Draw text background and text
-                y_offset = bbox[1] - len(lines) * 25 - 5
-                for j, line in enumerate(lines):
-                    text_bbox = draw.textbbox((0, 0), line, font=font)
+                if font:
+                    text_bbox = draw.textbbox((0, 0), display_label, font=font)
                     text_width = text_bbox[2] - text_bbox[0]
                     text_height = text_bbox[3] - text_bbox[1]
-                    
-                    draw.rectangle(
-                        [bbox[0], y_offset + j * 25, bbox[0] + text_width + 4, y_offset + j * 25 + text_height + 4], 
-                        fill='black'
-                    )
-                    draw.text((bbox[0] + 2, y_offset + j * 25 + 2), line, fill="white", font=font)
+                else:
+                    text_width, text_height = len(display_label) * 8, 20
+                
+                draw.rectangle(
+                    [bbox[0], bbox[1] - text_height - 4, bbox[0] + text_width + 4, bbox[1]], 
+                    fill='black'
+                )
+                draw.text((bbox[0] + 2, bbox[1] - text_height - 2), display_label, fill="white", font=font)
     
     return draw_image
 
-def main():
-    st.title("🔍 Florence-2 Object Detection App")
-    st.markdown("Upload an image and detect objects using Microsoft's Florence-2 model")
+def detect_objects(image, task_type):
+    """Main detection function"""
+    if image is None:
+        return None, "Please upload an image first."
     
-    # Load model
-    with st.spinner("Loading Florence-2 model..."):
-        model, processor, device = load_model()
+    # Convert to PIL if needed
+    if not isinstance(image, Image.Image):
+        image = Image.fromarray(image).convert('RGB')
+    else:
+        image = image.convert('RGB')
     
-    if model is None:
-        st.error("Failed to load model. Please check your internet connection and try again.")
-        return
-    
-    st.success(f"Model loaded successfully! Running on: {device}")
-    
-    # Sidebar for task selection
-    st.sidebar.title("Detection Settings")
-    
-    task_options = {
+    # Task mapping
+    task_prompts = {
         "Object Detection": "<OD>",
         "Dense Region Caption": "<DENSE_REGION_CAPTION>",
         "Region Proposal": "<REGION_PROPOSAL>"
     }
     
-    selected_task = st.sidebar.selectbox("Select Detection Task:", list(task_options.keys()))
-    task_prompt = task_options[selected_task]
+    task_prompt = task_prompts[task_type]
     
-    # File upload
-    uploaded_file = st.file_uploader(
-        "Choose an image...", 
-        type=['png', 'jpg', 'jpeg'],
-        help="Upload an image file (PNG, JPG, JPEG)"
-    )
+    # Run inference
+    results, status = run_florence_inference(image, task_prompt)
     
-    # URL input as alternative
-    st.markdown("**Or enter image URL:**")
-    image_url = st.text_input("Image URL (optional)")
+    if results is None:
+        return image, f"Detection failed: {status}"
     
-    # Process image
-    image = None
+    # Draw results
+    task_map = {
+        "Object Detection": "object_detection",
+        "Dense Region Caption": "dense_region_caption", 
+        "Region Proposal": "region_proposal"
+    }
     
-    if uploaded_file is not None:
-        image = Image.open(uploaded_file).convert('RGB')
-    elif image_url:
-        try:
-            response = requests.get(image_url)
-            image = Image.open(io.BytesIO(response.content)).convert('RGB')
-        except Exception as e:
-            st.error(f"Error loading image from URL: {str(e)}")
+    result_image = draw_bounding_boxes(image, results, task_map[task_type])
     
-    if image is not None:
-        # Display original image
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.subheader("Original Image")
-            st.image(image, use_column_width=True)
-            st.write(f"Image size: {image.size}")
-        
-        # Run detection
-        if st.button("🔍 Run Detection", type="primary"):
-            with st.spinner(f"Running {selected_task.lower()}..."):
-                results = run_florence_inference(model, processor, device, image, task_prompt)
-            
-            if results:
-                with col2:
-                    st.subheader("Detection Results")
-                    
-                    # Draw results on image
-                    if selected_task == "Object Detection":
-                        result_image = draw_bounding_boxes(image, results, "object_detection")
-                        st.image(result_image, use_column_width=True)
-                        
-                        # Display detection details
-                        if 'bboxes' in results and 'labels' in results:
-                            st.write(f"**Detected {len(results['labels'])} objects:**")
-                            for i, label in enumerate(results['labels']):
-                                bbox = results['bboxes'][i]
-                                st.write(f"• {label} - Box: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})")
-                    
-                    elif selected_task == "Dense Region Caption":
-                        result_image = draw_bounding_boxes(image, results, "dense_region_caption")
-                        st.image(result_image, use_column_width=True)
-                        
-                        # Display caption details
-                        if 'bboxes' in results and 'labels' in results:
-                            st.write(f"**Found {len(results['labels'])} regions:**")
-                            for i, label in enumerate(results['labels']):
-                                st.write(f"**Region {i+1}:** {label}")
-                    
-                    elif selected_task == "Region Proposal":
-                        result_image = draw_bounding_boxes(image, results, "object_detection")
-                        st.image(result_image, use_column_width=True)
-                        
-                        if 'bboxes' in results:
-                            st.write(f"**Proposed {len(results['bboxes'])} regions**")
-                
-                # Show raw results
-                with st.expander("Raw Results"):
-                    st.json(results)
+    # Format output text
+    output_text = format_results(results, task_type)
     
-    # Instructions
-    st.markdown("---")
-    st.markdown("""
-    ### How to use:
-    1. **Upload an image** or **enter an image URL**
-    2. **Select a detection task** from the sidebar:
-       - **Object Detection**: Detect and label objects with bounding boxes
-       - **Dense Region Caption**: Generate detailed captions for image regions
-       - **Region Proposal**: Propose regions of interest
-    3. **Click "Run Detection"** to process the image
-    
-    ### About Florence-2:
-    Florence-2 is Microsoft's vision foundation model that can handle various computer vision tasks including object detection, captioning, and visual question answering.
-    """)
+    return result_image, output_text
 
+def format_results(results, task_type):
+    """Format detection results for display"""
+    if not results:
+        return "No results found."
+    
+    output = []
+    
+    if task_type == "Object Detection":
+        if 'bboxes' in results and 'labels' in results:
+            output.append(f"🎯 Detected {len(results['labels'])} objects:\n")
+            for i, label in enumerate(results['labels']):
+                bbox = results['bboxes'][i]
+                output.append(f"• {label}")
+                output.append(f"  📍 Location: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n")
+    
+    elif task_type == "Dense Region Caption":
+        if 'bboxes' in results and 'labels' in results:
+            output.append(f"📝 Generated {len(results['labels'])} region captions:\n")
+            for i, label in enumerate(results['labels']):
+                output.append(f"Region {i+1}: {label}\n")
+    
+    elif task_type == "Region Proposal":
+        if 'bboxes' in results:
+            output.append(f"📋 Proposed {len(results['bboxes'])} regions of interest\n")
+            for i, bbox in enumerate(results['bboxes']):
+                output.append(f"Region {i+1}: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n")
+    
+    return "".join(output) if output else "No detections found."
+
+# Load model on startup
+print("Loading Florence-2 model...")
+load_status = load_model()
+print(load_status)
+
+# Create Gradio interface
+def create_interface():
+    with gr.Blocks(
+        title="Florence-2 Object Detection",
+        theme=gr.themes.Soft(),
+        css="""
+        .gradio-container {
+            max-width: 1200px !important;
+        }
+        .main-header {
+            text-align: center;
+            margin-bottom: 2rem;
+        }
+        """
+    ) as demo:
+        
+        gr.HTML("""
+        <div class="main-header">
+            <h1>🔍 Florence-2 Object Detection</h1>
+            <p>Upload an image and detect objects using Microsoft's Florence-2 model</p>
+        </div>
+        """)
+        
+        with gr.Row():
+            with gr.Column(scale=1):
+                # Input components
+                input_image = gr.Image(
+                    label="Upload Image",
+                    type="pil",
+                    height=400
+                )
+                
+                task_dropdown = gr.Dropdown(
+                    choices=["Object Detection", "Dense Region Caption", "Region Proposal"],
+                    value="Object Detection",
+                    label="Detection Task",
+                    info="Choose the type of detection to perform"
+                )
+                
+                detect_btn = gr.Button(
+                    "🔍 Run Detection", 
+                    variant="primary",
+                    size="lg"
+                )
+            
+            with gr.Column(scale=1):
+                # Output components
+                output_image = gr.Image(
+                    label="Detection Results",
+                    height=400
+                )
+                
+                output_text = gr.Textbox(
+                    label="Detection Details",
+                    lines=10,
+                    max_lines=15
+                )
+        
+        # Event handlers
+        detect_btn.click(
+            fn=detect_objects,
+            inputs=[input_image, task_dropdown],
+            outputs=[output_image, output_text]
+        )
+        
+        # Examples
+        gr.Examples(
+            examples=[
+                ["https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg", "Object Detection"],
+                ["https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg", "Dense Region Caption"],
+            ],
+            inputs=[input_image, task_dropdown],
+            outputs=[output_image, output_text],
+            fn=detect_objects,
+            cache_examples=False
+        )
+        
+        gr.HTML("""
+        <div style="margin-top: 2rem; padding: 1rem; background-color: #f0f0f0; border-radius: 8px;">
+            <h3>ℹ️ How to use:</h3>
+            <ul>
+                <li><strong>Object Detection:</strong> Detect and label objects with bounding boxes</li>
+                <li><strong>Dense Region Caption:</strong> Generate detailed captions for image regions</li>
+                <li><strong>Region Proposal:</strong> Propose regions of interest in the image</li>
+            </ul>
+            <p><strong>About:</strong> Florence-2 is Microsoft's vision foundation model for various computer vision tasks.</p>
+        </div>
+        """)
+    
+    return demo
+
+# Launch the app
 if __name__ == "__main__":
-    main()
+    demo = create_interface()
+    demo.launch()
