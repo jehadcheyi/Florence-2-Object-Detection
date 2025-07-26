@@ -5,6 +5,7 @@ import requests
 from transformers import AutoProcessor, AutoModelForCausalLM
 import io
 import numpy as np
+import sys
 
 # Global variables for model
 model = None
@@ -18,32 +19,48 @@ def load_model():
     try:
         model_name = "microsoft/Florence-2-base"
         
-        # Load model and processor
+        print("Loading processor...")
+        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+        
+        print("Loading model...")
         model = AutoModelForCausalLM.from_pretrained(
             model_name, 
             trust_remote_code=True,
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32
+            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            device_map="auto" if torch.cuda.is_available() else None
         )
-        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
         
         # Move model to GPU if available
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        model = model.to(device)
+        if not torch.cuda.is_available():
+            model = model.to(device)
         
-        return f"Model loaded successfully on {device}!"
+        print(f"Model loaded successfully on {device}!")
+        return f"✅ Model loaded successfully on {device}!"
+        
+    except ImportError as e:
+        error_msg = f"Missing dependencies: {str(e)}"
+        print(error_msg)
+        return f"❌ {error_msg}"
     except Exception as e:
-        return f"Error loading model: {str(e)}"
+        error_msg = f"Error loading model: {str(e)}"
+        print(error_msg)
+        return f"❌ {error_msg}"
 
 def run_florence_inference(image, task_prompt):
     """Run inference with Florence-2 model"""
     global model, processor, device
     
-    if model is None:
-        return None, "Model not loaded. Please wait for model to load."
+    if model is None or processor is None:
+        return None, "Model not loaded. Please check the startup logs."
     
     try:
         # Prepare inputs
-        inputs = processor(text=task_prompt, images=image, return_tensors="pt").to(device)
+        inputs = processor(text=task_prompt, images=image, return_tensors="pt")
+        
+        # Move inputs to device
+        if device == "cuda":
+            inputs = {k: v.to(device) if torch.is_tensor(v) else v for k, v in inputs.items()}
         
         # Generate
         with torch.no_grad():
@@ -65,7 +82,9 @@ def run_florence_inference(image, task_prompt):
         
         return parsed_answer, "Success"
     except Exception as e:
-        return None, f"Error during inference: {str(e)}"
+        error_msg = f"Error during inference: {str(e)}"
+        print(error_msg)
+        return None, error_msg
 
 def draw_bounding_boxes(image, detections, task_type):
     """Draw bounding boxes on image"""
@@ -95,19 +114,23 @@ def draw_bounding_boxes(image, detections, task_type):
                 draw.rectangle(bbox, outline=color, width=3)
                 
                 # Draw label
+                label_text = str(label)
                 if font:
-                    text_bbox = draw.textbbox((0, 0), str(label), font=font)
-                    text_width = text_bbox[2] - text_bbox[0]
-                    text_height = text_bbox[3] - text_bbox[1]
+                    try:
+                        text_bbox = draw.textbbox((0, 0), label_text, font=font)
+                        text_width = text_bbox[2] - text_bbox[0]
+                        text_height = text_bbox[3] - text_bbox[1]
+                    except:
+                        text_width, text_height = len(label_text) * 8, 20
                 else:
-                    text_width, text_height = 100, 20
+                    text_width, text_height = len(label_text) * 8, 20
                 
                 # Background for text
                 draw.rectangle(
                     [bbox[0], bbox[1] - text_height - 4, bbox[0] + text_width + 4, bbox[1]], 
                     fill=color
                 )
-                draw.text((bbox[0] + 2, bbox[1] - text_height - 2), str(label), fill="white", font=font)
+                draw.text((bbox[0] + 2, bbox[1] - text_height - 2), label_text, fill="white", font=font)
     
     elif task_type == "dense_region_caption":
         if 'bboxes' in detections and 'labels' in detections:
@@ -125,9 +148,12 @@ def draw_bounding_boxes(image, detections, task_type):
                 
                 # Draw text background and text
                 if font:
-                    text_bbox = draw.textbbox((0, 0), display_label, font=font)
-                    text_width = text_bbox[2] - text_bbox[0]
-                    text_height = text_bbox[3] - text_bbox[1]
+                    try:
+                        text_bbox = draw.textbbox((0, 0), display_label, font=font)
+                        text_width = text_bbox[2] - text_bbox[0]
+                        text_height = text_bbox[3] - text_bbox[1]
+                    except:
+                        text_width, text_height = len(display_label) * 8, 20
                 else:
                     text_width, text_height = len(display_label) * 8, 20
                 
@@ -143,6 +169,9 @@ def detect_objects(image, task_type):
     """Main detection function"""
     if image is None:
         return None, "Please upload an image first."
+    
+    if model is None:
+        return None, "❌ Model not loaded. Please check the startup logs for errors."
     
     # Convert to PIL if needed
     if not isinstance(image, Image.Image):
@@ -163,7 +192,7 @@ def detect_objects(image, task_type):
     results, status = run_florence_inference(image, task_prompt)
     
     if results is None:
-        return image, f"Detection failed: {status}"
+        return image, f"❌ Detection failed: {status}"
     
     # Draw results
     task_map = {
@@ -188,7 +217,7 @@ def format_results(results, task_type):
     
     if task_type == "Object Detection":
         if 'bboxes' in results and 'labels' in results:
-            output.append(f"🎯 Detected {len(results['labels'])} objects:\n")
+            output.append(f"🎯 Detected {len(results['labels'])} objects:\n\n")
             for i, label in enumerate(results['labels']):
                 bbox = results['bboxes'][i]
                 output.append(f"• {label}")
@@ -196,13 +225,13 @@ def format_results(results, task_type):
     
     elif task_type == "Dense Region Caption":
         if 'bboxes' in results and 'labels' in results:
-            output.append(f"📝 Generated {len(results['labels'])} region captions:\n")
+            output.append(f"📝 Generated {len(results['labels'])} region captions:\n\n")
             for i, label in enumerate(results['labels']):
-                output.append(f"Region {i+1}: {label}\n")
+                output.append(f"Region {i+1}: {label}\n\n")
     
     elif task_type == "Region Proposal":
         if 'bboxes' in results:
-            output.append(f"📋 Proposed {len(results['bboxes'])} regions of interest\n")
+            output.append(f"📋 Proposed {len(results['bboxes'])} regions of interest:\n\n")
             for i, bbox in enumerate(results['bboxes']):
                 output.append(f"Region {i+1}: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n")
     
@@ -229,10 +258,11 @@ def create_interface():
         """
     ) as demo:
         
-        gr.HTML("""
+        gr.HTML(f"""
         <div class="main-header">
             <h1>🔍 Florence-2 Object Detection</h1>
             <p>Upload an image and detect objects using Microsoft's Florence-2 model</p>
+            <p><strong>Status:</strong> {load_status}</p>
         </div>
         """)
         
@@ -278,17 +308,18 @@ def create_interface():
             outputs=[output_image, output_text]
         )
         
-        # Examples
-        gr.Examples(
-            examples=[
-                ["https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg", "Object Detection"],
-                ["https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg", "Dense Region Caption"],
-            ],
-            inputs=[input_image, task_dropdown],
-            outputs=[output_image, output_text],
-            fn=detect_objects,
-            cache_examples=False
-        )
+        # Only show examples if model loaded successfully
+        if "✅" in load_status:
+            gr.Examples(
+                examples=[
+                    ["https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg", "Object Detection"],
+                    ["https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg", "Dense Region Caption"],
+                ],
+                inputs=[input_image, task_dropdown],
+                outputs=[output_image, output_text],
+                fn=detect_objects,
+                cache_examples=False
+            )
         
         gr.HTML("""
         <div style="margin-top: 2rem; padding: 1rem; background-color: #f0f0f0; border-radius: 8px;">
