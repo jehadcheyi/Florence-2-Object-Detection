@@ -1,239 +1,102 @@
 import gradio as gr
-import requests
+import subprocess
+import torch
 from PIL import Image
-import io
-import os
-import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.patches as patches
-import json
+from transformers import AutoProcessor, AutoModelForCausalLM
 
-# Constants
-API_URL = "https://api-inference.huggingface.co/models/microsoft/Florence-2-base"
-HEADERS = {"Authorization": "Bearer hf_api_key"}  # Replace with your Hugging Face API key in production
+# Attempt to install flash-attn
+try:
+    subprocess.run('pip install flash-attn --no-build-isolation', env={'FLASH_ATTENTION_SKIP_CUDA_BUILD': "TRUE"}, check=True, shell=True)
+except subprocess.CalledProcessError as e:
+    print(f"Error installing flash-attn: {e}")
+    print("Continuing without flash-attn.")
 
-def query_florence2(image_bytes):
+# Determine the device to use
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+# Load the base model and processor
+try:
+    vision_language_model_base = AutoModelForCausalLM.from_pretrained('microsoft/Florence-2-base', trust_remote_code=True).to(device).eval()
+    vision_language_processor_base = AutoProcessor.from_pretrained('microsoft/Florence-2-base', trust_remote_code=True)
+except Exception as e:
+    print(f"Error loading base model: {e}")
+    vision_language_model_base = None
+    vision_language_processor_base = None
+
+# Load the large model and processor
+try:
+    vision_language_model_large = AutoModelForCausalLM.from_pretrained('microsoft/Florence-2-large', trust_remote_code=True).to(device).eval()
+    vision_language_processor_large = AutoProcessor.from_pretrained('microsoft/Florence-2-large', trust_remote_code=True)
+except Exception as e:
+    print(f"Error loading large model: {e}")
+    vision_language_model_large = None
+    vision_language_processor_large = None
+
+def describe_image(uploaded_image, model_choice):
     """
-    Query the Florence 2 model via Hugging Face Inference API.
-    
+    Generates a detailed description of the input image using the selected model.
     Args:
-        image_bytes: Image bytes to send to the API
-        
+        uploaded_image (PIL.Image.Image): The image to describe.
+        model_choice (str): The model to use, either "Base" or "Large".
     Returns:
-        API response
+        str: A detailed textual description of the image or an error message.
     """
-    response = requests.post(
-        API_URL,
-        headers=HEADERS,
-        data=image_bytes,
-        params={"task": "<OD>"}  # Object detection task
-    )
-    return response.json()
+    if uploaded_image is None:
+        return "Please upload an image."
 
-def filter_car_detections(detections, confidence_threshold=0.5):
-    """
-    Filter detection results to only include cars with confidence above threshold.
-    
-    Args:
-        detections: The detection results from the API
-        confidence_threshold: Threshold for confidence scores
-            
-    Returns:
-        Filtered detection results with only cars
-    """
-    if not detections or '<OD>' not in detections:
-        return {'<OD>': {'bboxes': [], 'labels': [], 'scores': []}}
-    
-    bboxes = detections['<OD>']['bboxes']
-    labels = detections['<OD>']['labels']
-    scores = detections['<OD>']['scores'] if 'scores' in detections['<OD>'] else [1.0] * len(labels)
-    
-    # Filter for car-related labels
-    car_keywords = ['car', 'truck', 'bus', 'vehicle', 'van', 'suv', 'automobile']
-    
-    filtered_bboxes = []
-    filtered_labels = []
-    filtered_scores = []
-    
-    for bbox, label, score in zip(bboxes, labels, scores):
-        if any(keyword in label.lower() for keyword in car_keywords) and score >= confidence_threshold:
-            filtered_bboxes.append(bbox)
-            filtered_labels.append(label)
-            filtered_scores.append(score)
-    
-    return {
-        '<OD>': {
-            'bboxes': filtered_bboxes,
-            'labels': filtered_labels,
-            'scores': filtered_scores
-        }
-    }
-
-def detect_cars(image, confidence_threshold=0.5):
-    """
-    Detect cars in the input image using Florence 2 API.
-    
-    Args:
-        image: Input image (numpy array from Gradio)
-        confidence_threshold: Confidence threshold for detections
-        
-    Returns:
-        Image with detection visualizations and detection text
-    """
-    if image is None:
-        return None, "No image provided."
-    
-    # Convert numpy array to PIL Image
-    if isinstance(image, np.ndarray):
-        pil_image = Image.fromarray(image)
+    if model_choice == "Base":
+        if vision_language_model_base is None:
+            return "Base model failed to load."
+        model = vision_language_model_base
+        processor = vision_language_processor_base
+    elif model_choice == "Large":
+        if vision_language_model_large is None:
+            return "Large model failed to load."
+        model = vision_language_model_large
+        processor = vision_language_processor_large
     else:
-        pil_image = image
-    
-    # Convert image to bytes
-    img_byte_arr = io.BytesIO()
-    pil_image.save(img_byte_arr, format='JPEG')
-    img_bytes = img_byte_arr.getvalue()
-    
-    try:
-        # Query the API
-        api_response = query_florence2(img_bytes)
-        
-        # Filter for car detections
-        car_detections = filter_car_detections(api_response, confidence_threshold)
-        
-        # Visualize detections
-        fig, ax = plt.subplots(1, figsize=(12, 9))
-        ax.imshow(np.array(pil_image))
-        
-        # Get detection results
-        if '<OD>' in car_detections:
-            bboxes = car_detections['<OD>']['bboxes']
-            labels = car_detections['<OD>']['labels']
-            scores = car_detections['<OD>']['scores']
-            
-            # Draw bounding boxes
-            for bbox, label, score in zip(bboxes, labels, scores):
-                x1, y1, x2, y2 = bbox
-                width = x2 - x1
-                height = y2 - y1
-                
-                # Create rectangle patch
-                rect = patches.Rectangle(
-                    (x1, y1), width, height, 
-                    linewidth=2, edgecolor='r', facecolor='none'
-                )
-                ax.add_patch(rect)
-                
-                # Add label with score
-                ax.text(
-                    x1, y1 - 10, 
-                    f"{label}: {score:.2f}", 
-                    color='red', 
-                    fontsize=12, 
-                    bbox=dict(facecolor='white', alpha=0.7)
-                )
-        
-        # Remove axis ticks
-        ax.set_xticks([])
-        ax.set_yticks([])
-        
-        # Set title
-        ax.set_title(f"Car Detection with Florence 2 - Found {len(car_detections['<OD>']['bboxes'])} vehicles")
-        
-        # Convert matplotlib figure to image
-        fig.canvas.draw()
-        img = Image.frombytes(
-            'RGB', 
-            fig.canvas.get_width_height(), 
-            fig.canvas.tostring_rgb()
+        return "Invalid model choice."
+
+    if not isinstance(uploaded_image, Image.Image):
+        uploaded_image = Image.fromarray(uploaded_image)
+
+    inputs = processor(text="<MORE_DETAILED_CAPTION>", images=uploaded_image, return_tensors="pt").to(device)
+    with torch.no_grad():
+        generated_ids = model.generate(
+            input_ids=inputs["input_ids"],
+            pixel_values=inputs["pixel_values"],
+            max_new_tokens=1024,
+            early_stopping=False,
+            do_sample=False,
+            num_beams=3,
         )
-        plt.close()
-        
-        # Format detection results as text
-        if '<OD>' in car_detections:
-            bboxes = car_detections['<OD>']['bboxes']
-            labels = car_detections['<OD>']['labels']
-            scores = car_detections['<OD>']['scores']
-            
-            detection_text = f"Found {len(bboxes)} vehicles:\n\n"
-            for i, (label, score) in enumerate(zip(labels, scores)):
-                detection_text += f"{i+1}. {label} (confidence: {score:.2f})\n"
-        else:
-            detection_text = "No vehicles detected."
-        
-        return img, detection_text
-    
-    except Exception as e:
-        return None, f"Error processing image: {str(e)}"
+    generated_text = processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
+    processed_description = processor.post_process_generation(
+        generated_text,
+        task="<MORE_DETAILED_CAPTION>",
+        image_size=(uploaded_image.width, uploaded_image.height)
+    )
+    image_description = processed_description["<MORE_DETAILED_CAPTION>"]
+    print("\nImage description generated!:", image_description)
+    return image_description
 
-def load_example_image(example_index):
-    """Load an example image based on index."""
-    example_images = [
-        "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/car.jpg",
-        "https://images.unsplash.com/photo-1533473359331-0135ef1b58bf?q=80&w=1000",
-        "https://images.unsplash.com/photo-1605559424843-9e4c228bf1c2?q=80&w=1000"
-    ]
-    
-    if 0 <= example_index < len(example_images):
-        try:
-            response = requests.get(example_images[example_index])
-            return Image.open(io.BytesIO(response.content))
-        except:
-            return None
-    else:
-        return None
+# Description for the interface
+description = "Select the model to use for generating the image description. 'Base' is smaller and faster, while 'Large' is more accurate but slower."
+if device == "cpu":
+    description += " Note: Running on CPU, which may be slow for large models."
 
 # Create the Gradio interface
-with gr.Blocks(title="Car Detection with Florence 2") as demo:
-    gr.Markdown("# 🚗 Car Detection with Florence 2")
-    gr.Markdown("""
-    This demo uses Microsoft's Florence 2 model to detect cars and other vehicles in images.
-    
-    Upload an image or use one of the examples below to see the model in action.
-    """)
-    
-    with gr.Row():
-        with gr.Column():
-            input_image = gr.Image(label="Input Image", type="pil")
-            confidence = gr.Slider(
-                minimum=0.1, 
-                maximum=1.0, 
-                value=0.5, 
-                step=0.05, 
-                label="Confidence Threshold"
-            )
-            detect_button = gr.Button("Detect Cars", variant="primary")
-            
-            with gr.Row():
-                example_btn1 = gr.Button("Example 1")
-                example_btn2 = gr.Button("Example 2")
-                example_btn3 = gr.Button("Example 3")
-        
-        with gr.Column():
-            output_image = gr.Image(label="Detection Results")
-            output_text = gr.Textbox(label="Detection Details", lines=10)
-    
-    # Set up event handlers
-    detect_button.click(
-        fn=detect_cars, 
-        inputs=[input_image, confidence], 
-        outputs=[output_image, output_text]
-    )
-    
-    # Example button handlers
-    example_btn1.click(
-        fn=lambda: load_example_image(0), 
-        outputs=input_image
-    )
-    example_btn2.click(
-        fn=lambda: load_example_image(1), 
-        outputs=input_image
-    )
-    example_btn3.click(
-        fn=lambda: load_example_image(2), 
-        outputs=input_image
-    )
+image_description_interface = gr.Interface(
+    fn=describe_image,
+    inputs=[
+        gr.Image(label="Upload Image", type="pil"),
+        gr.Radio(["Base", "Large"], label="Model Choice", value="Base")
+    ],
+    outputs=gr.Textbox(label="Generated Caption", lines=4, show_copy_button=True),
+    live=False,
+    title="Florence-2 Models Image Captions",
+    description=description
+)
 
-# Launch the app
-if __name__ == "__main__":
-    demo.launch()
+# Launch the interface
+image_description_interface.launch(debug=True, ssr_mode=False)
