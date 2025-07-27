@@ -137,7 +137,7 @@ def load_model():
             return error_msg
 
 def run_florence_inference(image, task_prompt):
-    """Run inference with Florence-2 model"""
+    """Run inference with Florence-2 model - Fixed for cache issues"""
     global model, processor, device
     
     if model is None or processor is None:
@@ -163,8 +163,16 @@ def run_florence_inference(image, task_prompt):
         
         print("🔄 Generating predictions...")
         
-        # Generate with conservative settings
+        # Clear any existing cache
+        if hasattr(model, 'clear_cache'):
+            model.clear_cache()
+        
+        # Generate with conservative settings and proper cache handling
         with torch.no_grad():
+            # Clear CUDA cache if available
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            
             generated_ids = model.generate(
                 input_ids=inputs["input_ids"],
                 pixel_values=inputs["pixel_values"],
@@ -172,8 +180,13 @@ def run_florence_inference(image, task_prompt):
                 num_beams=3,
                 do_sample=False,
                 early_stopping=True,
+                use_cache=True,  # Enable cache
                 pad_token_id=processor.tokenizer.pad_token_id if hasattr(processor.tokenizer, 'pad_token_id') else 0,
-                eos_token_id=processor.tokenizer.eos_token_id if hasattr(processor.tokenizer, 'eos_token_id') else 2
+                eos_token_id=processor.tokenizer.eos_token_id if hasattr(processor.tokenizer, 'eos_token_id') else 2,
+                # Add these parameters to handle cache properly
+                output_attentions=False,
+                output_hidden_states=False,
+                return_dict_in_generate=False
             )
         
         # Decode the generated text
@@ -195,6 +208,41 @@ def run_florence_inference(image, task_prompt):
     except Exception as e:
         error_msg = f"❌ Error during inference: {str(e)}"
         print(error_msg)
+        
+        # Try alternative generation approach if cache error occurs
+        if "Cache only has" in str(e) or "cache" in str(e).lower():
+            print("🔄 Trying alternative generation without cache...")
+            try:
+                with torch.no_grad():
+                    # Clear any existing cache
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    
+                    # Try generation without cache
+                    generated_ids = model.generate(
+                        input_ids=inputs["input_ids"],
+                        pixel_values=inputs["pixel_values"],
+                        max_new_tokens=512,  # Reduced tokens
+                        num_beams=1,  # Greedy decoding
+                        do_sample=False,
+                        use_cache=False,  # Disable cache
+                        pad_token_id=processor.tokenizer.pad_token_id if hasattr(processor.tokenizer, 'pad_token_id') else 0,
+                        eos_token_id=processor.tokenizer.eos_token_id if hasattr(processor.tokenizer, 'eos_token_id') else 2
+                    )
+                
+                generated_text = processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
+                parsed_answer = processor.post_process_generation(
+                    generated_text, 
+                    task=task_prompt, 
+                    image_size=(image.width, image.height)
+                )
+                
+                print("✅ Alternative generation successful!")
+                return parsed_answer, "✅ Success (fallback mode)"
+                
+            except Exception as e2:
+                print(f"❌ Alternative generation also failed: {str(e2)}")
+        
         import traceback
         traceback.print_exc()
         return None, error_msg
