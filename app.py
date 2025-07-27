@@ -8,6 +8,8 @@ import numpy as np
 import warnings
 import os
 import sys
+import re
+import json
 
 # Suppress warnings
 warnings.filterwarnings("ignore")
@@ -136,6 +138,142 @@ def load_model():
             print("3. Check CUDA compatibility if using GPU")
             return error_msg
 
+def parse_florence_response(generated_text, task_prompt, image_size):
+    """Manual parsing of Florence-2 response when post_process_generation fails"""
+    try:
+        print(f"🔍 Parsing generated text: {generated_text}")
+        
+        # Clean the generated text
+        # Remove the input prompt and special tokens
+        clean_text = generated_text.replace(task_prompt, "").strip()
+        
+        # Remove common special tokens
+        special_tokens = ["<s>", "</s>", "<pad>", "<unk>", "<|endoftext|>"]
+        for token in special_tokens:
+            clean_text = clean_text.replace(token, "")
+        
+        print(f"🧹 Cleaned text: {clean_text}")
+        
+        results = {}
+        
+        if task_prompt == "<OD>":  # Object Detection
+            # Look for patterns like: object_name<loc_x1><loc_y1><loc_x2><loc_y2>
+            # or JSON-like structures
+            
+            # Try to find location tokens
+            loc_pattern = r'<loc_(\d+)>'
+            locations = re.findall(loc_pattern, clean_text)
+            
+            if locations:
+                print(f"🎯 Found location tokens: {locations}")
+                
+                # Convert location tokens to coordinates
+                # Florence-2 uses normalized coordinates (0-1000)
+                coords = [int(loc) for loc in locations]
+                
+                if len(coords) >= 4 and len(coords) % 4 == 0:
+                    # Group coordinates into bounding boxes
+                    bboxes = []
+                    for i in range(0, len(coords), 4):
+                        x1, y1, x2, y2 = coords[i:i+4]
+                        # Convert from normalized (0-1000) to pixel coordinates
+                        x1 = (x1 / 1000.0) * image_size[0]
+                        y1 = (y1 / 1000.0) * image_size[1]
+                        x2 = (x2 / 1000.0) * image_size[0]
+                        y2 = (y2 / 1000.0) * image_size[1]
+                        bboxes.append([x1, y1, x2, y2])
+                    
+                    # Extract labels (text between location tokens)
+                    text_parts = re.split(r'<loc_\d+>', clean_text)
+                    labels = [part.strip() for part in text_parts if part.strip()]
+                    
+                    # If we have fewer labels than boxes, create generic labels
+                    while len(labels) < len(bboxes):
+                        labels.append(f"object_{len(labels)+1}")
+                    
+                    results = {
+                        'bboxes': bboxes[:len(labels)],
+                        'labels': labels[:len(bboxes)]
+                    }
+                    
+                    print(f"✅ Parsed {len(bboxes)} detections")
+            
+            else:
+                # Try alternative parsing methods
+                print("🔄 Trying alternative parsing...")
+                
+                # Look for any numbers that could be coordinates
+                numbers = re.findall(r'\b\d+\b', clean_text)
+                if len(numbers) >= 4:
+                    coords = [int(n) for n in numbers]
+                    if len(coords) >= 4:
+                        # Assume first 4 numbers are a bounding box
+                        x1, y1, x2, y2 = coords[:4]
+                        # Convert if they seem to be normalized
+                        if all(c <= 1000 for c in [x1, y1, x2, y2]):
+                            x1 = (x1 / 1000.0) * image_size[0]
+                            y1 = (y1 / 1000.0) * image_size[1]
+                            x2 = (x2 / 1000.0) * image_size[0]
+                            y2 = (y2 / 1000.0) * image_size[1]
+                        
+                        results = {
+                            'bboxes': [[x1, y1, x2, y2]],
+                            'labels': ['detected_object']
+                        }
+        
+        elif task_prompt == "<DENSE_REGION_CAPTION>":
+            # Similar parsing for dense captions
+            loc_pattern = r'<loc_(\d+)>'
+            locations = re.findall(loc_pattern, clean_text)
+            
+            if locations:
+                coords = [int(loc) for loc in locations]
+                if len(coords) >= 4:
+                    bboxes = []
+                    for i in range(0, len(coords), 4):
+                        if i + 3 < len(coords):
+                            x1, y1, x2, y2 = coords[i:i+4]
+                            x1 = (x1 / 1000.0) * image_size[0]
+                            y1 = (y1 / 1000.0) * image_size[1]
+                            x2 = (x2 / 1000.0) * image_size[0]
+                            y2 = (y2 / 1000.0) * image_size[1]
+                            bboxes.append([x1, y1, x2, y2])
+                    
+                    # Extract captions
+                    text_parts = re.split(r'<loc_\d+>', clean_text)
+                    captions = [part.strip() for part in text_parts if part.strip()]
+                    
+                    results = {
+                        'bboxes': bboxes,
+                        'labels': captions[:len(bboxes)]
+                    }
+        
+        elif task_prompt == "<REGION_PROPOSAL>":
+            # Parse region proposals
+            loc_pattern = r'<loc_(\d+)>'
+            locations = re.findall(loc_pattern, clean_text)
+            
+            if locations:
+                coords = [int(loc) for loc in locations]
+                bboxes = []
+                for i in range(0, len(coords), 4):
+                    if i + 3 < len(coords):
+                        x1, y1, x2, y2 = coords[i:i+4]
+                        x1 = (x1 / 1000.0) * image_size[0]
+                        y1 = (y1 / 1000.0) * image_size[1]
+                        x2 = (x2 / 1000.0) * image_size[0]
+                        y2 = (y2 / 1000.0) * image_size[1]
+                        bboxes.append([x1, y1, x2, y2])
+                
+                results = {'bboxes': bboxes}
+        
+        print(f"📊 Final parsed results: {results}")
+        return results
+        
+    except Exception as e:
+        print(f"❌ Error in manual parsing: {e}")
+        return {}
+
 def run_florence_inference(image, task_prompt):
     """Run inference with Florence-2 model - Fixed for cache issues"""
     global model, processor, device
@@ -167,89 +305,109 @@ def run_florence_inference(image, task_prompt):
         if hasattr(model, 'clear_cache'):
             model.clear_cache()
         
-        # Generate with conservative settings and proper cache handling
-        with torch.no_grad():
-            # Clear CUDA cache if available
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        generated_text = None
+        
+        # Try primary generation
+        try:
+            with torch.no_grad():
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                
+                generated_ids = model.generate(
+                    input_ids=inputs["input_ids"],
+                    pixel_values=inputs["pixel_values"],
+                    max_new_tokens=1024,
+                    num_beams=3,
+                    do_sample=False,
+                    early_stopping=True,
+                    use_cache=True,
+                    pad_token_id=processor.tokenizer.pad_token_id if hasattr(processor.tokenizer, 'pad_token_id') else 0,
+                    eos_token_id=processor.tokenizer.eos_token_id if hasattr(processor.tokenizer, 'eos_token_id') else 2,
+                    output_attentions=False,
+                    output_hidden_states=False,
+                    return_dict_in_generate=False
+                )
             
-            generated_ids = model.generate(
-                input_ids=inputs["input_ids"],
-                pixel_values=inputs["pixel_values"],
-                max_new_tokens=1024,
-                num_beams=3,
-                do_sample=False,
-                early_stopping=True,
-                use_cache=True,  # Enable cache
-                pad_token_id=processor.tokenizer.pad_token_id if hasattr(processor.tokenizer, 'pad_token_id') else 0,
-                eos_token_id=processor.tokenizer.eos_token_id if hasattr(processor.tokenizer, 'eos_token_id') else 2,
-                # Add these parameters to handle cache properly
-                output_attentions=False,
-                output_hidden_states=False,
-                return_dict_in_generate=False
-            )
-        
-        # Decode the generated text
-        generated_text = processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
-        print(f"🔄 Generated text: {generated_text[:100]}...")
-        
-        # Post-process the results
-        parsed_answer = processor.post_process_generation(
-            generated_text, 
-            task=task_prompt, 
-            image_size=(image.width, image.height)
-        )
-        
-        print(f"✅ Inference completed successfully!")
-        print(f"📊 Results: {parsed_answer}")
-        
-        return parsed_answer, "✅ Success"
-        
-    except Exception as e:
-        error_msg = f"❌ Error during inference: {str(e)}"
-        print(error_msg)
-        
-        # Try alternative generation approach if cache error occurs
-        if "Cache only has" in str(e) or "cache" in str(e).lower():
-            print("🔄 Trying alternative generation without cache...")
+            generated_text = processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
+            generation_mode = "primary"
+            
+        except Exception as e:
+            print(f"⚠️ Primary generation failed: {e}")
+            
+            # Fallback generation
             try:
                 with torch.no_grad():
-                    # Clear any existing cache
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                     
-                    # Try generation without cache
                     generated_ids = model.generate(
                         input_ids=inputs["input_ids"],
                         pixel_values=inputs["pixel_values"],
-                        max_new_tokens=512,  # Reduced tokens
-                        num_beams=1,  # Greedy decoding
+                        max_new_tokens=512,
+                        num_beams=1,
                         do_sample=False,
-                        use_cache=False,  # Disable cache
+                        use_cache=False,
                         pad_token_id=processor.tokenizer.pad_token_id if hasattr(processor.tokenizer, 'pad_token_id') else 0,
                         eos_token_id=processor.tokenizer.eos_token_id if hasattr(processor.tokenizer, 'eos_token_id') else 2
                     )
                 
                 generated_text = processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
-                parsed_answer = processor.post_process_generation(
-                    generated_text, 
-                    task=task_prompt, 
-                    image_size=(image.width, image.height)
-                )
-                
-                print("✅ Alternative generation successful!")
-                return parsed_answer, "✅ Success (fallback mode)"
+                generation_mode = "fallback"
                 
             except Exception as e2:
-                print(f"❌ Alternative generation also failed: {str(e2)}")
+                return None, f"❌ Both generation methods failed: {str(e2)}"
         
+        print(f"🔄 Generated text ({generation_mode}): {generated_text}")
+        
+        # Try official post-processing first
+        try:
+            parsed_answer = processor.post_process_generation(
+                generated_text, 
+                task=task_prompt, 
+                image_size=(image.width, image.height)
+            )
+            
+            if parsed_answer and (
+                ('bboxes' in parsed_answer and len(parsed_answer['bboxes']) > 0) or
+                ('labels' in parsed_answer and len(parsed_answer['labels']) > 0)
+            ):
+                print("✅ Official post-processing successful!")
+                print(f"📊 Results: {parsed_answer}")
+                return parsed_answer, f"✅ Success ({generation_mode} mode)"
+            else:
+                print("⚠️ Official post-processing returned empty results, trying manual parsing...")
+                
+        except Exception as e:
+            print(f"⚠️ Official post-processing failed: {e}")
+            print("🔄 Trying manual parsing...")
+        
+        # Manual parsing as fallback
+        parsed_answer = parse_florence_response(generated_text, task_prompt, (image.width, image.height))
+        
+        if parsed_answer and (
+            ('bboxes' in parsed_answer and len(parsed_answer['bboxes']) > 0) or
+            ('labels' in parsed_answer and len(parsed_answer['labels']) > 0)
+        ):
+            print("✅ Manual parsing successful!")
+            return parsed_answer, f"✅ Success ({generation_mode} mode - manual parsing)"
+        else:
+            # Return the raw text for debugging
+            return {
+                'raw_text': generated_text,
+                'bboxes': [],
+                'labels': []
+            }, f"⚠️ No detections found ({generation_mode} mode). Raw output available for debugging."
+        
+    except Exception as e:
+        error_msg = f"❌ Error during inference: {str(e)}"
+        print(error_msg)
         import traceback
         traceback.print_exc()
         return None, error_msg
 
 def draw_bounding_boxes(image, detections, task_type):
     """Draw bounding boxes on image with improved error handling"""
-    if detections is None:
+    if detections is None or not detections:
         return image
     
     try:
@@ -264,101 +422,80 @@ def draw_bounding_boxes(image, detections, task_type):
         
         colors = ['red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'brown', 'cyan', 'magenta']
         
-        if task_type in ["object_detection", "region_proposal"]:
-            if 'bboxes' in detections and 'labels' in detections:
-                bboxes = detections['bboxes']
-                labels = detections['labels']
-                
-                print(f"🎨 Drawing {len(bboxes)} bounding boxes")
-                
-                for i, (bbox, label) in enumerate(zip(bboxes, labels)):
-                    try:
-                        color = colors[i % len(colors)]
-                        
-                        # Ensure bbox coordinates are valid
-                        x1, y1, x2, y2 = [max(0, min(int(coord), max(image.size))) for coord in bbox]
-                        
-                        # Ensure coordinates are in correct order
-                        x1, x2 = min(x1, x2), max(x1, x2)
-                        y1, y2 = min(y1, y2), max(y1, y2)
-                        
-                        # Skip invalid boxes
-                        if x2 - x1 < 1 or y2 - y1 < 1:
-                            continue
-                        
-                        # Draw bounding box
-                        draw.rectangle([x1, y1, x2, y2], outline=color, width=3)
-                        
-                        # Draw label with background
-                        label_text = str(label)[:30]  # Truncate long labels
-                        
-                        # Calculate text size
-                        if font:
-                            bbox_text = draw.textbbox((0, 0), label_text, font=font)
-                            text_width = bbox_text[2] - bbox_text[0]
-                            text_height = bbox_text[3] - bbox_text[1]
-                        else:
-                            text_width = len(label_text) * 8
-                            text_height = 15
-                        
-                        # Ensure text fits in image
-                        text_x = min(x1, image.width - text_width - 8)
-                        text_y = max(text_height + 4, y1)
-                        
-                        # Draw text background
-                        draw.rectangle(
-                            [text_x, text_y - text_height - 4, text_x + text_width + 8, text_y], 
-                            fill=color
-                        )
-                        
-                        # Draw text
-                        draw.text((text_x + 4, text_y - text_height - 2), label_text, fill="white", font=font)
-                        
-                    except Exception as e:
-                        print(f"⚠️ Error drawing box {i}: {e}")
-                        continue
+        # Check if we have valid detections
+        if 'bboxes' not in detections or not detections['bboxes']:
+            print("⚠️ No bounding boxes found in detections")
+            return image
         
-        elif task_type == "dense_region_caption":
-            if 'bboxes' in detections and 'labels' in detections:
-                bboxes = detections['bboxes']
-                labels = detections['labels']
+        bboxes = detections['bboxes']
+        labels = detections.get('labels', [])
+        
+        print(f"🎨 Drawing {len(bboxes)} bounding boxes")
+        
+        for i, bbox in enumerate(bboxes):
+            try:
+                color = colors[i % len(colors)]
                 
-                print(f"🎨 Drawing {len(bboxes)} region captions")
+                # Ensure bbox coordinates are valid
+                if len(bbox) != 4:
+                    print(f"⚠️ Invalid bbox format: {bbox}")
+                    continue
                 
-                for i, (bbox, label) in enumerate(zip(bboxes, labels)):
-                    try:
-                        color = colors[i % len(colors)]
-                        
-                        # Process coordinates
-                        x1, y1, x2, y2 = [max(0, min(int(coord), max(image.size))) for coord in bbox]
-                        x1, x2 = min(x1, x2), max(x1, x2)
-                        y1, y2 = min(y1, y2), max(y1, y2)
-                        
-                        if x2 - x1 < 1 or y2 - y1 < 1:
-                            continue
-                        
-                        # Draw bounding box
-                        draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
-                        
-                        # Truncate long labels
-                        display_label = str(label)[:50] + "..." if len(str(label)) > 50 else str(label)
-                        
-                        # Draw text with background
-                        text_width = min(len(display_label) * 6, x2 - x1)
-                        text_height = 15
-                        
-                        text_x = x1
-                        text_y = max(text_height + 4, y1)
-                        
-                        draw.rectangle(
-                            [text_x, text_y - text_height - 4, text_x + text_width + 8, text_y], 
-                            fill='black'
-                        )
-                        draw.text((text_x + 4, text_y - text_height - 2), display_label, fill="white", font=font)
-                        
-                    except Exception as e:
-                        print(f"⚠️ Error drawing caption {i}: {e}")
-                        continue
+                x1, y1, x2, y2 = bbox
+                
+                # Convert to integers and ensure they're within image bounds
+                x1 = max(0, min(int(x1), image.width))
+                y1 = max(0, min(int(y1), image.height))
+                x2 = max(0, min(int(x2), image.width))
+                y2 = max(0, min(int(y2), image.height))
+                
+                # Ensure coordinates are in correct order
+                if x1 > x2:
+                    x1, x2 = x2, x1
+                if y1 > y2:
+                    y1, y2 = y2, y1
+                
+                # Skip invalid boxes
+                if x2 - x1 < 2 or y2 - y1 < 2:
+                    print(f"⚠️ Skipping too small bbox: {bbox}")
+                    continue
+                
+                print(f"🎨 Drawing box {i}: ({x1}, {y1}, {x2}, {y2})")
+                
+                # Draw bounding box
+                draw.rectangle([x1, y1, x2, y2], outline=color, width=3)
+                
+                # Draw label
+                if i < len(labels):
+                    label_text = str(labels[i])[:30]
+                else:
+                    label_text = f"detection_{i+1}"
+                
+                # Calculate text size
+                if font:
+                    bbox_text = draw.textbbox((0, 0), label_text, font=font)
+                    text_width = bbox_text[2] - bbox_text[0]
+                    text_height = bbox_text[3] - bbox_text[1]
+                else:
+                    text_width = len(label_text) * 8
+                    text_height = 15
+                
+                # Position text
+                text_x = min(x1, image.width - text_width - 8)
+                text_y = max(text_height + 4, y1)
+                
+                # Draw text background
+                draw.rectangle(
+                    [text_x, text_y - text_height - 4, text_x + text_width + 8, text_y], 
+                    fill=color
+                )
+                
+                # Draw text
+                draw.text((text_x + 4, text_y - text_height - 2), label_text, fill="white", font=font)
+                
+            except Exception as e:
+                print(f"⚠️ Error drawing box {i}: {e}")
+                continue
         
         return draw_image
         
@@ -409,18 +546,12 @@ def detect_objects(image, task_type):
             return image, f"❌ Detection failed: {status}"
         
         # Draw results
-        task_map = {
-            "Object Detection": "object_detection",
-            "Dense Region Caption": "dense_region_caption", 
-            "Region Proposal": "region_proposal"
-        }
-        
-        result_image = draw_bounding_boxes(image, results, task_map[task_type])
+        result_image = draw_bounding_boxes(image, results, task_type.lower().replace(" ", "_"))
         
         # Format output text
         output_text = format_results(results, task_type)
         
-        return result_image, f"✅ {status}\n\n{output_text}"
+        return result_image, f"{status}\n\n{output_text}"
         
     except Exception as e:
         error_msg = f"❌ Error in detection: {str(e)}"
@@ -437,25 +568,39 @@ def format_results(results, task_type):
     output = []
     
     try:
+        # Show raw text if available for debugging
+        if 'raw_text' in results:
+            output.append(f"🔍 Raw Model Output:\n{results['raw_text']}\n\n")
+        
         if task_type == "Object Detection":
-            if 'bboxes' in results and 'labels' in results:
-                output.append(f"🎯 Detected {len(results['labels'])} objects:\n\n")
-                for i, label in enumerate(results['labels']):
-                    bbox = results['bboxes'][i]
+            if 'bboxes' in results and results['bboxes']:
+                labels = results.get('labels', [])
+                output.append(f"🎯 Detected {len(results['bboxes'])} objects:\n\n")
+                for i, bbox in enumerate(results['bboxes']):
+                    label = labels[i] if i < len(labels) else f"object_{i+1}"
                     output.append(f"  • {label}\n")
                     output.append(f"    📍 Box: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n\n")
+            else:
+                output.append("No objects detected.\n")
         
         elif task_type == "Dense Region Caption":
-            if 'bboxes' in results and 'labels' in results:
-                output.append(f"📝 Generated {len(results['labels'])} region captions:\n\n")
-                for i, label in enumerate(results['labels']):
-                    output.append(f"  Region {i+1}: {label}\n\n")
+            if 'bboxes' in results and results['bboxes']:
+                labels = results.get('labels', [])
+                output.append(f"📝 Generated {len(results['bboxes'])} region captions:\n\n")
+                for i, bbox in enumerate(results['bboxes']):
+                    caption = labels[i] if i < len(labels) else f"region_{i+1}"
+                    output.append(f"  Region {i+1}: {caption}\n")
+                    output.append(f"    📍 Box: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n\n")
+            else:
+                output.append("No regions captioned.\n")
         
         elif task_type == "Region Proposal":
-            if 'bboxes' in results:
+            if 'bboxes' in results and results['bboxes']:
                 output.append(f"📋 Proposed {len(results['bboxes'])} regions:\n\n")
                 for i, bbox in enumerate(results['bboxes']):
                     output.append(f"  Region {i+1}: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n")
+            else:
+                output.append("No regions proposed.\n")
         
         return "".join(output) if output else "No detections found."
         
@@ -589,32 +734,4 @@ def create_interface():
         <div style="margin-top: 2rem; padding: 2rem; background: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%); border-radius: 15px;">
             <h3>ℹ️ How to Use:</h3>
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; margin: 1rem 0;">
-                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h4>🎯 Object Detection</h4>
-                    <p>Identifies and locates objects with bounding boxes and labels</p>
-                </div>
-                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h4>📝 Dense Region Caption</h4>
-                    <p>Generates detailed descriptions for different regions of the image</p>
-                </div>
-                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h4>📋 Region Proposal</h4>
-                    <p>Suggests areas of interest that might contain objects</p>
-                </div>
-            </div>
-            <p style="text-align: center; margin-top: 1rem;"><strong>About Florence-2:</strong> A unified vision-language foundation model capable of handling multiple computer vision and vision-language tasks with state-of-the-art performance.</p>
-        </div>
-        """)
-    
-    return demo
-
-# Launch the app
-if __name__ == "__main__":
-    demo = create_interface()
-    demo.launch(
-        server_name="0.0.0.0",
-        server_port=7860,
-        share=False,
-        show_error=True,
-        quiet=False
-    )
+                <div style="background: white; padding: 1rem; border
