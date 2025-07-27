@@ -17,138 +17,191 @@ model = None
 processor = None
 device = None
 
-def check_flash_attn():
-    """Check if flash_attn is available"""
+def check_dependencies():
+    """Check and report dependency versions"""
+    print("🔍 Checking dependencies...")
+    print(f"🐍 Python: {sys.version}")
+    print(f"🔥 PyTorch: {torch.__version__}")
+    
+    try:
+        import torchvision
+        print(f"👁️ Torchvision: {torchvision.__version__}")
+    except ImportError:
+        print("❌ Torchvision not found")
+    
+    try:
+        import transformers
+        print(f"🤗 Transformers: {transformers.__version__}")
+    except ImportError:
+        print("❌ Transformers not found")
+    
     try:
         import flash_attn
-        print(f"✅ flash_attn available: {flash_attn.__version__}")
+        print(f"⚡ Flash Attention: {flash_attn.__version__}")
         return True
     except ImportError:
-        print("⚠️ flash_attn not available, will use eager attention")
+        print("⚠️ Flash Attention not available (will use fallback)")
         return False
 
 def load_model():
-    """Load Florence-2 model and processor with comprehensive error handling"""
+    """Load Florence-2 model and processor with maximum compatibility"""
     global model, processor, device
     
     model_name = "microsoft/Florence-2-base"
-    flash_attn_available = check_flash_attn()
+    flash_attn_available = check_dependencies()
     
-    # Set environment variables to control attention implementation
+    # Set environment variables for compatibility
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["DISABLE_FLASH_ATTENTION"] = "1"
     
     try:
-        print("🔄 Loading processor...")
+        print("\n🔄 Step 1: Loading processor...")
         processor = AutoProcessor.from_pretrained(
             model_name, 
-            trust_remote_code=True
+            trust_remote_code=True,
+            use_fast=False  # Use slow tokenizer for better compatibility
         )
         print("✅ Processor loaded successfully!")
         
-        print("🔄 Loading model...")
-        
-        # Determine device
+        print("🔄 Step 2: Determining device...")
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        print(f"🎯 Target device: {device}")
+        print(f"🎯 Using device: {device}")
         
-        # Model loading configuration
-        model_kwargs = {
-            "trust_remote_code": True,
-            "low_cpu_mem_usage": True,
-            "torch_dtype": torch.float16 if device == "cuda" else torch.float32,
-        }
+        if device == "cuda":
+            print(f"🎮 GPU: {torch.cuda.get_device_name(0)}")
+            print(f"💾 GPU Memory: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB")
         
-        # Try different attention implementations
-        attention_configs = [
-            {"attn_implementation": "eager"},
-            {"attn_implementation": "sdpa"},
-            {},  # Default
+        print("🔄 Step 3: Loading model...")
+        
+        # Try multiple loading strategies
+        loading_strategies = [
+            {
+                "name": "Optimized GPU/CPU",
+                "config": {
+                    "trust_remote_code": True,
+                    "torch_dtype": torch.float16 if device == "cuda" else torch.float32,
+                    "device_map": "auto" if device == "cuda" else None,
+                    "low_cpu_mem_usage": True,
+                    "attn_implementation": "eager"
+                }
+            },
+            {
+                "name": "SDPA Attention",
+                "config": {
+                    "trust_remote_code": True,
+                    "torch_dtype": torch.float32,
+                    "low_cpu_mem_usage": True,
+                    "attn_implementation": "sdpa"
+                }
+            },
+            {
+                "name": "Basic Configuration",
+                "config": {
+                    "trust_remote_code": True,
+                    "torch_dtype": torch.float32,
+                    "low_cpu_mem_usage": True,
+                    "device_map": None
+                }
+            },
+            {
+                "name": "Minimal Configuration",
+                "config": {
+                    "trust_remote_code": True,
+                    "torch_dtype": torch.float32
+                }
+            }
         ]
         
         model_loaded = False
         
-        for i, attn_config in enumerate(attention_configs):
+        for i, strategy in enumerate(loading_strategies):
             try:
-                print(f"🔄 Attempt {i+1}: Loading with config {attn_config}")
-                
-                current_kwargs = {**model_kwargs, **attn_config}
+                print(f"🔄 Attempt {i+1}: {strategy['name']}")
                 
                 model = AutoModelForCausalLM.from_pretrained(
                     model_name,
-                    **current_kwargs
+                    **strategy['config']
                 )
                 
-                # Move to device
-                model = model.to(device)
+                # Move to device if needed
+                if strategy['config'].get('device_map') is None:
+                    model = model.to(device)
+                
                 model.eval()
                 
-                print(f"✅ Model loaded successfully on {device} with {attn_config}!")
+                print(f"✅ Model loaded successfully with {strategy['name']}!")
                 model_loaded = True
                 break
                 
             except Exception as e:
-                print(f"❌ Attempt {i+1} failed: {str(e)}")
+                print(f"❌ {strategy['name']} failed: {str(e)[:100]}...")
+                if model is not None:
+                    del model
+                    model = None
+                torch.cuda.empty_cache() if torch.cuda.is_available() else None
                 continue
         
         if not model_loaded:
-            raise Exception("All loading attempts failed")
+            raise Exception("All loading strategies failed")
+        
+        # Test the model with a simple forward pass
+        print("🔄 Step 4: Testing model...")
+        test_successful = test_model()
+        
+        if test_successful:
+            return f"✅ Model loaded and tested successfully on {device}!"
+        else:
+            return f"⚠️ Model loaded on {device} but test failed - may have issues"
             
-        return f"✅ Model loaded successfully on {device}!"
+    except Exception as e:
+        error_msg = f"❌ Model loading failed: {str(e)}"
+        print(error_msg)
+        print("\n🔧 Troubleshooting suggestions:")
+        print("1. Check if you have enough memory (RAM/VRAM)")
+        print("2. Try restarting the application")
+        print("3. Check internet connection for model download")
+        return error_msg
+
+def test_model():
+    """Test the model with a simple inference"""
+    global model, processor, device
+    
+    try:
+        # Create a small test image
+        test_image = Image.new('RGB', (224, 224), color='red')
+        
+        # Simple test inference
+        inputs = processor(text="<OD>", images=test_image, return_tensors="pt")
+        inputs = {k: v.to(device) if torch.is_tensor(v) else v for k, v in inputs.items()}
+        
+        with torch.no_grad():
+            outputs = model.generate(
+                input_ids=inputs["input_ids"],
+                pixel_values=inputs["pixel_values"],
+                max_new_tokens=10,
+                do_sample=False
+            )
+        
+        print("✅ Model test passed!")
+        return True
         
     except Exception as e:
-        print(f"❌ Primary loading failed: {str(e)}")
-        
-        # Ultimate fallback - try loading with absolute minimal config
-        try:
-            print("🔄 Trying ultimate fallback...")
-            
-            # Force CPU and minimal config
-            device = "cpu"
-            
-            processor = AutoProcessor.from_pretrained(
-                model_name, 
-                trust_remote_code=True,
-                use_fast=False
-            )
-            
-            # Load with most basic configuration
-            model = AutoModelForCausalLM.from_pretrained(
-                model_name,
-                trust_remote_code=True,
-                torch_dtype=torch.float32,
-                device_map=None,
-                low_cpu_mem_usage=True,
-                use_safetensors=False,  # Fallback to pickle
-            )
-            
-            model = model.to(device)
-            model.eval()
-            
-            print(f"✅ Model loaded with ultimate fallback on {device}!")
-            return f"✅ Model loaded with fallback config on {device}!"
-            
-        except Exception as e2:
-            error_msg = f"❌ All loading attempts failed. Final error: {str(e2)}"
-            print(error_msg)
-            print("\n🔧 Troubleshooting suggestions:")
-            print("1. Try: pip install flash-attn==2.5.8")
-            print("2. Or remove flash-attn requirement entirely")
-            print("3. Check CUDA compatibility if using GPU")
-            return error_msg
+        print(f"❌ Model test failed: {str(e)}")
+        return False
 
 def run_florence_inference(image, task_prompt):
     """Run inference with Florence-2 model"""
     global model, processor, device
     
     if model is None or processor is None:
-        return None, "❌ Model not loaded. Please check the startup logs."
+        return None, "❌ Model not loaded. Please restart the application."
     
     try:
         # Ensure image is in RGB format
         if image.mode != 'RGB':
             image = image.convert('RGB')
         
-        print(f"🔄 Running inference with task: {task_prompt}")
+        print(f"🔄 Running inference: {task_prompt}")
         print(f"📐 Image size: {image.size}")
         
         # Prepare inputs
@@ -172,13 +225,12 @@ def run_florence_inference(image, task_prompt):
                 num_beams=3,
                 do_sample=False,
                 early_stopping=True,
-                pad_token_id=processor.tokenizer.pad_token_id if hasattr(processor.tokenizer, 'pad_token_id') else 0,
-                eos_token_id=processor.tokenizer.eos_token_id if hasattr(processor.tokenizer, 'eos_token_id') else 2
+                pad_token_id=processor.tokenizer.pad_token_id,
+                eos_token_id=processor.tokenizer.eos_token_id
             )
         
         # Decode the generated text
         generated_text = processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
-        print(f"🔄 Generated text: {generated_text[:100]}...")
         
         # Post-process the results
         parsed_answer = processor.post_process_generation(
@@ -187,34 +239,34 @@ def run_florence_inference(image, task_prompt):
             image_size=(image.width, image.height)
         )
         
-        print(f"✅ Inference completed successfully!")
-        print(f"📊 Results: {parsed_answer}")
-        
+        print(f"✅ Inference completed!")
         return parsed_answer, "✅ Success"
         
     except Exception as e:
-        error_msg = f"❌ Error during inference: {str(e)}"
+        error_msg = f"❌ Inference error: {str(e)}"
         print(error_msg)
-        import traceback
-        traceback.print_exc()
         return None, error_msg
 
 def draw_bounding_boxes(image, detections, task_type):
-    """Draw bounding boxes on image with improved error handling"""
-    if detections is None:
+    """Draw bounding boxes on image"""
+    if detections is None or not detections:
         return image
     
     try:
         draw_image = image.copy()
         draw = ImageDraw.Draw(draw_image)
         
-        # Use default font
+        # Try to load a font
         try:
-            font = ImageFont.load_default()
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 12)
         except:
-            font = None
+            try:
+                font = ImageFont.load_default()
+            except:
+                font = None
         
-        colors = ['red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'brown', 'cyan', 'magenta']
+        colors = ['#FF0000', '#00FF00', '#0000FF', '#FFFF00', '#FF00FF', '#00FFFF', 
+                 '#FFA500', '#800080', '#FFC0CB', '#A52A2A']
         
         if task_type in ["object_detection", "region_proposal"]:
             if 'bboxes' in detections and 'labels' in detections:
@@ -228,21 +280,28 @@ def draw_bounding_boxes(image, detections, task_type):
                         color = colors[i % len(colors)]
                         
                         # Ensure bbox coordinates are valid
-                        x1, y1, x2, y2 = [max(0, min(int(coord), max(image.size))) for coord in bbox]
+                        x1, y1, x2, y2 = bbox
+                        x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
                         
-                        # Ensure coordinates are in correct order
-                        x1, x2 = min(x1, x2), max(x1, x2)
-                        y1, y2 = min(y1, y2), max(y1, y2)
+                        # Clamp coordinates to image bounds
+                        x1 = max(0, min(x1, image.width))
+                        y1 = max(0, min(y1, image.height))
+                        x2 = max(0, min(x2, image.width))
+                        y2 = max(0, min(y2, image.height))
+                        
+                        # Ensure proper ordering
+                        if x1 > x2: x1, x2 = x2, x1
+                        if y1 > y2: y1, y2 = y2, y1
                         
                         # Skip invalid boxes
-                        if x2 - x1 < 1 or y2 - y1 < 1:
+                        if x2 - x1 < 2 or y2 - y1 < 2:
                             continue
                         
                         # Draw bounding box
-                        draw.rectangle([x1, y1, x2, y2], outline=color, width=3)
+                        draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
                         
-                        # Draw label with background
-                        label_text = str(label)[:30]  # Truncate long labels
+                        # Draw label
+                        label_text = str(label)[:25]  # Truncate long labels
                         
                         # Calculate text size
                         if font:
@@ -250,21 +309,21 @@ def draw_bounding_boxes(image, detections, task_type):
                             text_width = bbox_text[2] - bbox_text[0]
                             text_height = bbox_text[3] - bbox_text[1]
                         else:
-                            text_width = len(label_text) * 8
-                            text_height = 15
+                            text_width = len(label_text) * 6
+                            text_height = 12
                         
-                        # Ensure text fits in image
-                        text_x = min(x1, image.width - text_width - 8)
-                        text_y = max(text_height + 4, y1)
+                        # Position text
+                        text_x = x1
+                        text_y = max(0, y1 - text_height - 2)
                         
                         # Draw text background
                         draw.rectangle(
-                            [text_x, text_y - text_height - 4, text_x + text_width + 8, text_y], 
+                            [text_x, text_y, text_x + text_width + 4, text_y + text_height + 2], 
                             fill=color
                         )
                         
                         # Draw text
-                        draw.text((text_x + 4, text_y - text_height - 2), label_text, fill="white", font=font)
+                        draw.text((text_x + 2, text_y + 1), label_text, fill="white", font=font)
                         
                     except Exception as e:
                         print(f"⚠️ Error drawing box {i}: {e}")
@@ -275,38 +334,32 @@ def draw_bounding_boxes(image, detections, task_type):
                 bboxes = detections['bboxes']
                 labels = detections['labels']
                 
-                print(f"🎨 Drawing {len(bboxes)} region captions")
-                
                 for i, (bbox, label) in enumerate(zip(bboxes, labels)):
                     try:
                         color = colors[i % len(colors)]
                         
-                        # Process coordinates
-                        x1, y1, x2, y2 = [max(0, min(int(coord), max(image.size))) for coord in bbox]
-                        x1, x2 = min(x1, x2), max(x1, x2)
-                        y1, y2 = min(y1, y2), max(y1, y2)
+                        x1, y1, x2, y2 = [int(coord) for coord in bbox]
+                        x1 = max(0, min(x1, image.width))
+                        y1 = max(0, min(y1, image.height))
+                        x2 = max(0, min(x2, image.width))
+                        y2 = max(0, min(y2, image.height))
                         
-                        if x2 - x1 < 1 or y2 - y1 < 1:
+                        if x1 > x2: x1, x2 = x2, x1
+                        if y1 > y2: y1, y2 = y2, y1
+                        
+                        if x2 - x1 < 2 or y2 - y1 < 2:
                             continue
                         
                         # Draw bounding box
                         draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
                         
-                        # Truncate long labels
-                        display_label = str(label)[:50] + "..." if len(str(label)) > 50 else str(label)
+                        # Draw caption (truncated)
+                        caption = str(label)[:40] + "..." if len(str(label)) > 40 else str(label)
                         
-                        # Draw text with background
-                        text_width = min(len(display_label) * 6, x2 - x1)
-                        text_height = 15
-                        
-                        text_x = x1
-                        text_y = max(text_height + 4, y1)
-                        
-                        draw.rectangle(
-                            [text_x, text_y - text_height - 4, text_x + text_width + 8, text_y], 
-                            fill='black'
-                        )
-                        draw.text((text_x + 4, text_y - text_height - 2), display_label, fill="white", font=font)
+                        # Simple text positioning
+                        text_y = max(0, y1 - 15)
+                        draw.rectangle([x1, text_y, x1 + len(caption) * 6 + 4, text_y + 14], fill='black')
+                        draw.text((x1 + 2, text_y + 1), caption, fill="white", font=font)
                         
                     except Exception as e:
                         print(f"⚠️ Error drawing caption {i}: {e}")
@@ -319,12 +372,12 @@ def draw_bounding_boxes(image, detections, task_type):
         return image
 
 def detect_objects(image, task_type):
-    """Main detection function with comprehensive error handling"""
+    """Main detection function"""
     if image is None:
         return None, "❌ Please upload an image first."
     
     if model is None or processor is None:
-        return None, "❌ Model not loaded. Please check the startup logs for errors."
+        return None, "❌ Model not loaded. Please check the startup logs."
     
     try:
         # Convert to PIL if needed
@@ -333,16 +386,13 @@ def detect_objects(image, task_type):
         else:
             image = image.convert('RGB')
         
-        print(f"📸 Processing image: {image.size}")
-        
-        # Resize image if too large to avoid memory issues
+        # Resize if too large
         max_size = 1024
-        original_size = image.size
         if max(image.size) > max_size:
             ratio = max_size / max(image.size)
             new_size = tuple(int(dim * ratio) for dim in image.size)
             image = image.resize(new_size, Image.Resampling.LANCZOS)
-            print(f"📐 Resized image from {original_size} to {new_size}")
+            print(f"📐 Resized to {new_size}")
         
         # Task mapping
         task_prompts = {
@@ -352,7 +402,6 @@ def detect_objects(image, task_type):
         }
         
         task_prompt = task_prompts[task_type]
-        print(f"🎯 Running {task_type} with prompt: {task_prompt}")
         
         # Run inference
         results, status = run_florence_inference(image, task_prompt)
@@ -368,18 +417,14 @@ def detect_objects(image, task_type):
         }
         
         result_image = draw_bounding_boxes(image, results, task_map[task_type])
-        
-        # Format output text
         output_text = format_results(results, task_type)
         
         return result_image, f"✅ {status}\n\n{output_text}"
         
     except Exception as e:
-        error_msg = f"❌ Error in detection: {str(e)}"
+        error_msg = f"❌ Detection error: {str(e)}"
         print(error_msg)
-        import traceback
-        traceback.print_exc()
-        return image if 'image' in locals() else None, error_msg
+        return image, error_msg
 
 def format_results(results, task_type):
     """Format detection results for display"""
@@ -395,7 +440,7 @@ def format_results(results, task_type):
                 for i, label in enumerate(results['labels']):
                     bbox = results['bboxes'][i]
                     output.append(f"  • {label}\n")
-                    output.append(f"    📍 Box: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n\n")
+                    output.append(f"    📍 Location: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n\n")
         
         elif task_type == "Dense Region Caption":
             if 'bboxes' in results and 'labels' in results:
@@ -405,7 +450,7 @@ def format_results(results, task_type):
         
         elif task_type == "Region Proposal":
             if 'bboxes' in results:
-                output.append(f"📋 Proposed {len(results['bboxes'])} regions:\n\n")
+                output.append(f"📋 Found {len(results['bboxes'])} regions of interest:\n\n")
                 for i, bbox in enumerate(results['bboxes']):
                     output.append(f"  Region {i+1}: ({bbox[0]:.0f}, {bbox[1]:.0f}, {bbox[2]:.0f}, {bbox[3]:.0f})\n")
         
@@ -414,50 +459,33 @@ def format_results(results, task_type):
     except Exception as e:
         return f"Error formatting results: {str(e)}"
 
-# Load model on startup
-print("=" * 60)
-print("🚀 Florence-2 Object Detection Application")
-print("=" * 60)
-
-if torch.cuda.is_available():
-    print(f"🎮 CUDA Device: {torch.cuda.get_device_name(0)}")
-    print(f"💾 CUDA Memory: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB")
-else:
-    print("💻 Using CPU")
-
-print(f"🐍 Python: {sys.version}")
-print(f"🔥 PyTorch: {torch.__version__}")
+# Initialize application
+print("=" * 70)
+print("🚀 Florence-2 Object Detection Application Starting...")
+print("=" * 70)
 
 print("\n🔄 Loading Florence-2 model...")
 load_status = load_model()
 print(f"\n📊 Final Status: {load_status}")
-print("=" * 60)
+print("=" * 70)
 
 # Create Gradio interface
 def create_interface():
     with gr.Blocks(
         title="Florence-2 Object Detection",
-        theme=gr.themes.Soft(),
-        css="""
-        .gradio-container {
-            max-width: 1400px !important;
-        }
-        .status-box {
-            padding: 1rem;
-            border-radius: 8px;
-            margin: 1rem 0;
-        }
-        """
+        theme=gr.themes.Soft()
     ) as demo:
         
         status_color = "#28a745" if "✅" in load_status else "#dc3545"
         
         gr.HTML(f"""
-        <div style="text-align: center; margin-bottom: 2rem; padding: 2rem; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.2);">
+        <div style="text-align: center; margin-bottom: 2rem; padding: 2rem; 
+                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
+                    color: white; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.2);">
             <h1 style="margin: 0; font-size: 2.5em;">🔍 Florence-2 Object Detection</h1>
-            <p style="margin: 0.5rem 0; font-size: 1.2em;">Advanced Computer Vision with Microsoft's Foundation Model</p>
+            <p style="margin: 0.5rem 0; font-size: 1.2em;">Microsoft's Advanced Vision Foundation Model</p>
             <div style="background: rgba(255,255,255,0.1); padding: 1rem; border-radius: 10px; margin-top: 1rem;">
-                <strong>Model Status:</strong> <span style="color: {status_color};">{load_status}</span>
+                <strong>Status:</strong> <span style="color: {status_color};">{load_status}</span>
             </div>
         </div>
         """)
@@ -467,42 +495,30 @@ def create_interface():
                 input_image = gr.Image(
                     label="📤 Upload Image",
                     type="pil",
-                    height=450
+                    height=400
                 )
                 
                 task_dropdown = gr.Dropdown(
                     choices=["Object Detection", "Dense Region Caption", "Region Proposal"],
                     value="Object Detection",
-                    label="🎯 Detection Task",
-                    info="Choose the type of analysis to perform"
+                    label="🎯 Analysis Type"
                 )
                 
                 detect_btn = gr.Button(
-                    "🚀 Run Detection", 
+                    "🚀 Analyze Image", 
                     variant="primary",
                     size="lg"
                 )
-                
-                # System info
-                gr.HTML(f"""
-                <div class="status-box" style="background-color: #f8f9fa; border-left: 4px solid #007bff;">
-                    <h4>🖥️ System Info</h4>
-                    <strong>Device:</strong> {device if device else 'Not loaded'}<br>
-                    <strong>Model:</strong> microsoft/Florence-2-base<br>
-                    <strong>PyTorch:</strong> {torch.__version__}
-                </div>
-                """)
             
             with gr.Column(scale=1):
                 output_image = gr.Image(
-                    label="🎯 Detection Results",
-                    height=450
+                    label="🎯 Results",
+                    height=400
                 )
                 
                 output_text = gr.Textbox(
-                    label="📋 Detection Details",
-                    lines=15,
-                    max_lines=25,
+                    label="📋 Details",
+                    lines=12,
                     show_copy_button=True
                 )
         
@@ -510,63 +526,35 @@ def create_interface():
         detect_btn.click(
             fn=detect_objects,
             inputs=[input_image, task_dropdown],
-            outputs=[output_image, output_text],
-            show_progress=True
+            outputs=[output_image, output_text]
         )
         
-        # Auto-run on image upload (optional)
         input_image.change(
             fn=detect_objects,
             inputs=[input_image, task_dropdown],
-            outputs=[output_image, output_text],
-            show_progress=True
+            outputs=[output_image, output_text]
         )
         
-        # Examples section (only if model loaded successfully)
+        # Examples
         if "✅" in load_status:
             gr.Examples(
                 examples=[
-                    ["https://images.unsplash.com/photo-1544947950-fa07a98d237f?w=800", "Object Detection"],
-                    ["https://images.unsplash.com/photo-1517849845537-4d257902454a?w=800", "Dense Region Caption"],
-                    ["https://images.unsplash.com/photo-1506905925346-21bda4d32df4?w=800", "Region Proposal"],
+                    ["https://images.unsplash.com/photo-1544947950-fa07a98d237f?w=600", "Object Detection"],
+                    ["https://images.unsplash.com/photo-1517849845537-4d257902454a?w=600", "Dense Region Caption"],
                 ],
                 inputs=[input_image, task_dropdown],
-                outputs=[output_image, output_text],
                 fn=detect_objects,
-                cache_examples=False,
-                label="📸 Try these examples"
+                outputs=[output_image, output_text],
+                cache_examples=False
             )
-        
-        gr.HTML("""
-        <div style="margin-top: 2rem; padding: 2rem; background: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%); border-radius: 15px;">
-            <h3>ℹ️ How to Use:</h3>
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; margin: 1rem 0;">
-                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h4>🎯 Object Detection</h4>
-                    <p>Identifies and locates objects with bounding boxes and labels</p>
-                </div>
-                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h4>📝 Dense Region Caption</h4>
-                    <p>Generates detailed descriptions for different regions of the image</p>
-                </div>
-                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h4>📋 Region Proposal</h4>
-                    <p>Suggests areas of interest that might contain objects</p>
-                </div>
-            </div>
-            <p style="text-align: center; margin-top: 1rem;"><strong>About Florence-2:</strong> A unified vision-language foundation model capable of handling multiple computer vision and vision-language tasks with state-of-the-art performance.</p>
-        </div>
-        """)
     
     return demo
 
-# Launch the app
+# Launch
 if __name__ == "__main__":
     demo = create_interface()
     demo.launch(
         server_name="0.0.0.0",
         server_port=7860,
-        share=False,
-        show_error=True,
-        quiet=False
+        show_error=True
     )
