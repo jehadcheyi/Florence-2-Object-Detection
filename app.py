@@ -735,3 +735,33 @@ def create_interface():
             <h3>ℹ️ How to Use:</h3>
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; margin: 1rem 0;">
                 <div style="background: white; padding: 1rem; border
+                                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                    <h4>🎯 Object Detection</h4>
+                    <p>Identifies and locates objects with bounding boxes and labels</p>
+                </div>
+                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                    <h4>📝 Dense Region Caption</h4>
+                    <p>Generates detailed descriptions for different regions of the image</p>
+                </div>
+                <div style="background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                    <h4>📋 Region Proposal</h4>
+                    <p>Suggests areas of interest that might contain objects</p>
+                </div>
+            </div>
+            <p style="text-align: center; margin-top: 1rem;"><strong>About Florence-2:</strong> A unified vision-language foundation model capable of handling multiple computer vision and vision-language tasks with state-of-the-art performance.</p>
+        </div>
+        """)
+    
+    return demo
+
+# Launch the app
+if __name__ == "__main__":
+    demo = create_interface()
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=7860,
+        share=True,
+        show_error=True,
+        quiet=False
+    )
+
